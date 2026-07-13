@@ -1,0 +1,1543 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Pixel Runner · 平台跳跃冒险</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    height: 100%;
+    background: #2c1a3e;
+    font-family: 'Courier New', ui-monospace, monospace;
+    overflow: hidden;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  body {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+    min-height: 100vh;
+    background:
+      radial-gradient(ellipse at 30% 20%, #4a2a5e 0%, #2c1a3e 60%),
+      #2c1a3e;
+  }
+  #wrap {
+    position: relative;
+    width: min(96vw, 960px);
+    aspect-ratio: 960 / 600;
+  }
+  #game {
+    display: block;
+    width: 100%;
+    height: 100%;
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+    background: #f6c578;
+    border: 3px solid #1a0f24;
+    box-shadow:
+      0 0 0 2px #f6c578,
+      0 12px 40px rgba(0,0,0,0.55);
+  }
+  #hint {
+    margin-top: 14px;
+    color: #e6c8ff;
+    font-size: 13px;
+    letter-spacing: 1.5px;
+    text-align: center;
+    text-shadow: 0 2px 4px rgba(0,0,0,0.4);
+  }
+  #hint kbd {
+    display: inline-block;
+    padding: 2px 6px;
+    margin: 0 2px;
+    background: #f6c578;
+    color: #2c1a3e;
+    border-radius: 3px;
+    font-family: inherit;
+    font-weight: bold;
+    font-size: 11px;
+  }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="960" height="600"></canvas></div>
+<div id="hint">
+  <kbd>&larr;</kbd><kbd>&rarr;</kbd> 移动 &nbsp;&middot;&nbsp; <kbd>Space</kbd>/<kbd>&uarr;</kbd> 跳跃 &nbsp;&middot;&nbsp; <kbd>R</kbd> 重开
+</div>
+<script src="./pixel-runner-music.js"></script>
+<script>
+"use strict";
+// ============================================================
+//  Pixel Runner — a Super Mario Bros inspired platformer
+// ============================================================
+
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+ctx.imageSmoothingEnabled = false;
+
+const W = canvas.width;   // 960
+const H = canvas.height;  // 600
+const GROUND_Y = 488;     // top of the ground
+let LEVEL_END;            // set by loadLevel()
+
+// ---------- Audio (Web Audio API synth) ----------
+let audioCtx = null;
+function ensureAudio() {
+  if (!audioCtx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (AC) {
+      audioCtx = new AC();
+      PixelRunnerMusic.attachContext(audioCtx);
+    }
+  }
+  if (audioCtx && audioCtx.state === "suspended") audioCtx.resume();
+}
+function tone(opts) {
+  const { type = "square", freq, freq2, dur = 0.1, vol = 0.08, attack = 0.005, release = 0.05, delay = 0 } = opts;
+  if (!audioCtx) return;
+  const t0 = audioCtx.currentTime + delay;
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = type;
+  osc.frequency.setValueAtTime(freq, t0);
+  if (freq2 != null) osc.frequency.exponentialRampToValueAtTime(Math.max(1, freq2), t0 + dur);
+  gain.gain.setValueAtTime(0.0001, t0);
+  gain.gain.exponentialRampToValueAtTime(vol, t0 + attack);
+  gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur + release);
+  osc.connect(gain).connect(audioCtx.destination);
+  osc.start(t0);
+  osc.stop(t0 + dur + release + 0.02);
+}
+function noiseBurst(opts) {
+  const { dur = 0.1, vol = 0.08, freq = 1200, delay = 0 } = opts || {};
+  if (!audioCtx) return;
+  const t0 = audioCtx.currentTime + delay;
+  const bufSize = Math.floor(audioCtx.sampleRate * dur);
+  const buf = audioCtx.createBuffer(1, bufSize, audioCtx.sampleRate);
+  const data = buf.getChannelData(0);
+  for (let i = 0; i < bufSize; i++) {
+    const env = 1 - i / bufSize;
+    data[i] = (Math.random() * 2 - 1) * env * env;
+  }
+  const src = audioCtx.createBufferSource();
+  src.buffer = buf;
+  const filter = audioCtx.createBiquadFilter();
+  filter.type = "lowpass";
+  filter.frequency.value = freq;
+  const gain = audioCtx.createGain();
+  gain.gain.value = vol;
+  src.connect(filter).connect(gain).connect(audioCtx.destination);
+  src.start(t0);
+}
+const sfx = {
+  jump()    { tone({ type: "square",   freq: 380, freq2: 760, dur: 0.10, vol: 0.06 }); },
+  stomp()   { tone({ type: "triangle", freq: 220, freq2: 80,  dur: 0.10, vol: 0.12 });
+              noiseBurst({ dur: 0.06, vol: 0.08, freq: 900 }); },
+  powerup() { const notes = [523, 659, 784, 1046];
+              notes.forEach((f, i) => tone({ type: "square", freq: f, dur: 0.09, vol: 0.08, delay: i * 0.07 })); },
+  shrink()  { tone({ type: "sawtooth", freq: 660, freq2: 220, dur: 0.30, vol: 0.08 });
+              tone({ type: "square",   freq: 440, freq2: 110, dur: 0.30, vol: 0.05, delay: 0.05 }); },
+  death()   { tone({ type: "sawtooth", freq: 440, freq2: 55,  dur: 0.70, vol: 0.10 });
+              noiseBurst({ dur: 0.40, vol: 0.06, freq: 400 }); },
+  win()     { const notes = [523, 659, 784, 1046, 1318];
+              notes.forEach((f, i) => tone({ type: "square", freq: f, dur: 0.16, vol: 0.09, delay: i * 0.12 }));
+              setTimeout(() => {
+                [784, 1046, 1318, 1568].forEach((f, i) => tone({ type: "triangle", freq: f, dur: 0.20, vol: 0.08, delay: i * 0.10 }));
+              }, notes.length * 120 + 80); },
+};
+
+// ---------- Input ----------
+const keys = Object.create(null);
+window.addEventListener("keydown", (e) => {
+  const k = e.key.toLowerCase();
+  if (["arrowleft","arrowright","arrowup"," ","a","d","w","r"].includes(k)) e.preventDefault();
+  keys[k] = true;
+  if (k === "r" || k === "enter") restart();
+  if (k === " " || k === "arrowup" || k === "w") ensureAudio();
+});
+window.addEventListener("keyup", (e) => { keys[e.key.toLowerCase()] = false; });
+canvas.addEventListener("pointerdown", ensureAudio, { once: true });
+
+// ---------- World data: 5 levels with increasing difficulty ----------
+const levels = [
+  {
+    name: "Green Plains",
+    sky: ["#fbd58c", "#f6a06c", "#b85770"],
+    ground: [[0,900],[1080,620],[1800,520],[2420,700],[3220,800],[4100,800]],
+    platforms: [[980,380,110],[1160,320,110],[1340,380,110],[1880,360,120],[2080,290,120],[2480,380,110],[2660,320,110],[2840,260,110],[3280,360,120],[3470,280,120],[3660,360,120]],
+    enemies: [[380,160,720,-1],[650,160,820,1],[1200,1080,1580,-1],[1480,1080,1620,1],[1900,1820,2280,-1],[2120,1820,2280,1],[2580,2440,3080,-1],[2820,2440,3080,1],[2980,2440,3080,-1],[3340,3240,3980,-1],[3520,3240,3980,1],[3700,3240,3980,-1],[4200,4120,4700,-1]],
+    colas: [[540,452],[1410,344],[2895,224],[4260,452]],
+    coffees: [[2120,254],[3700,452]],
+    sprites: [[3510,244],[3980,452]],
+    flagX: 4520, castleX: 4640
+  },
+  {
+    name: "Mushroom Hills",
+    sky: ["#a8d8ff", "#7ab8e8", "#5a8bc8"],
+    ground: [[0,700],[880,500],[1500,450],[2050,600],[2750,550],[3450,700],[4250,650]],
+    platforms: [[750,380,100],[920,320,100],[1080,380,100],[1450,360,110],[1620,290,110],[2000,380,100],[2180,320,100],[2350,260,100],[2520,320,100],[2700,380,100],[2900,300,100],[3400,360,110],[3580,280,110],[3750,200,110],[4200,380,100],[4380,320,100]],
+    enemies: [[300,160,540,-1],[520,160,620,1],[1000,880,1280,-1],[1200,880,1300,1],[1600,1500,1850,-1],[1780,1500,1880,1],[2150,2050,2550,-1],[2350,2050,2580,1],[2500,2050,2600,-1],[2850,2750,3200,-1],[3050,2750,3220,1],[3180,2750,3250,-1],[3550,3450,4050,-1],[3750,3450,4080,1],[3900,3450,4100,-1],[4350,4250,4780,-1],[4500,4250,4800,1]],
+    colas: [[400,452],[1100,344],[2400,224],[3800,164]],
+    coffees: [[1700,254],[3200,344]],
+    sprites: [[3950,164]],
+    flagX: 4600, castleX: 4720
+  },
+  {
+    name: "Sky Bridges",
+    sky: ["#d8d8e8", "#a8a8c0", "#6868a0"],
+    ground: [[0,600],[800,500],[1600,500],[2400,400],[3200,500],[4000,500]],
+    platforms: [[650,380,90],[800,300,90],[950,220,90],[1400,360,100],[1550,280,100],[1700,200,100],[2150,380,90],[2300,300,90],[2450,220,90],[2700,360,100],[2850,280,100],[3000,200,100],[3400,380,90],[3550,300,90],[3700,220,90],[4200,360,100],[4350,280,100]],
+    enemies: [[250,100,480,-1],[450,100,520,1],[900,800,1180,-1],[1100,800,1200,1],[1450,1600,1800,-1],[1650,1600,1820,1],[1780,1600,1850,-1],[2200,2400,2700,-1],[2400,2400,2720,1],[2580,2400,2750,-1],[2750,3200,3600,-1],[2950,3200,3620,1],[3150,3200,3650,-1],[3450,4000,4400,-1],[3650,4000,4420,1],[3850,4000,4450,-1],[4250,4000,4500,-1],[4400,4000,4520,1]],
+    colas: [[1050,184],[1750,164],[3050,164],[4400,244]],
+    coffees: [[2700,324]],
+    sprites: [[3700,184]],
+    flagX: 4800, castleX: 4920
+  },
+  {
+    name: "Cave Depths",
+    sky: ["#4a3a5e", "#2e1a3e", "#1a0a2e"],
+    ground: [[0,500],[600,400],[1100,500],[1700,300],[2100,600],[2800,400],[3300,500],[3900,600]],
+    platforms: [[550,360,90],[700,280,90],[850,360,90],[1050,360,90],[1200,280,90],[1650,360,90],[1800,280,90],[2050,360,90],[2200,280,90],[2400,200,90],[2750,360,90],[2900,280,90],[3250,360,90],[3400,280,90],[3600,200,90],[3850,360,90],[4000,280,90],[4200,200,90]],
+    enemies: [[200,60,380,-1],[350,60,420,1],[650,600,950,-1],[800,600,980,1],[1200,1100,1550,-1],[1380,1100,1580,1],[1500,1100,1600,-1],[1750,1700,1950,-1],[1880,1700,1980,1],[2150,2100,2650,-1],[2350,2100,2680,1],[2520,2100,2700,-1],[2850,2800,3150,-1],[3000,2800,3180,1],[3350,3300,3800,-1],[3550,3300,3820,1],[3700,3300,3850,-1],[3950,3900,4450,-1],[4150,3900,4480,1],[4320,3900,4500,-1],[4500,3900,4520,-1]],
+    colas: [[1200,244],[2400,164],[3650,164]],
+    coffees: [[2200,324]],
+    sprites: [[3650,164],[4250,164]],
+    flagX: 4700, castleX: 4820
+  },
+  {
+    name: "Boss Run",
+    sky: ["#ff8c5a", "#d8442a", "#8a2010"],
+    ground: [[0,500],[680,500],[1360,500],[2040,500],[2720,500],[3400,1700]],
+    platforms: [[600,380,80],[750,300,80],[900,220,80],[1050,300,80],[1200,380,80],[1450,360,90],[1600,280,90],[1750,200,90],[2150,380,80],[2300,300,80],[2450,220,80],[2600,300,80],[2950,360,90],[3100,280,90],[3250,200,90],[3750,380,80],[3900,300,80],[4050,220,80],[4200,300,80],[4350,380,80]],
+    enemies: [[200,60,380,-1],[350,60,420,1],[900,800,1200,-1],[1100,800,1220,1],[1600,1500,1850,-1],[1780,1500,1880,1],[2250,2200,2900,-1],[2450,2200,2920,1],[2650,2200,2950,-1],[2820,2200,2980,-1],[3050,3000,3700,-1],[3250,3000,3720,1],[3450,3000,3750,-1],[3620,3000,3780,1],[3850,3800,4500,-1],[4050,3800,4520,1],[4250,3800,4550,-1],[4420,3800,4580,1],[4600,3800,4620,-1]],
+    colas: [[1000,184]],
+    coffees: [],
+    sprites: [],
+    flagX: 5000, castleX: 5120
+  },
+  {
+    name: "Redstone Behemoth",
+    sky: ["#2a0a0a", "#5a1a1a", "#1a0505"],
+    ground: [[0,600],[700,5300]],
+    platforms: [[800,380,100],[1000,300,100],[1200,380,100],[1600,300,100],[1900,380,100],[2200,300,100],[2600,380,100],[2900,300,100],[3200,380,100],[3600,300,100],[4000,380,100],[4400,300,100],[4800,380,100],[5200,300,100]],
+    enemies: [],
+    boss: { x: 2500, spawnX: 2500, minX: 700, maxX: 5700, dir: -1, hp: 3, maxHp: 3, inv: 0, dead: false, frame: 0, y: 0 },
+    colas: [[300,452],[1500,264]],
+    coffees: [[3500,264]],
+    sprites: [[4200,344]],
+    flagX: 5800, castleX: 5920
+  }
+];
+
+let currentLevel = 0;
+let ground, platforms, enemies, colas, coffees, sprites, flag, castle;
+
+function loadLevel(n) {
+  currentLevel = n;
+  const L = levels[n];
+  ground = L.ground.map(g => ({x: g[0], w: g[1]}));
+  platforms = L.platforms.map(p => ({x: p[0], y: p[1], w: p[2]}));
+  enemies = L.enemies.map(([x, minX, maxX, dir]) => ({
+    x, spawnX: x, minX, maxX, dir,
+    frame: 0, dead: false, deadT: 0, y: GROUND_Y - 28, vy: 0
+  }));
+  colas = L.colas.map(c => ({x: c[0], y: c[1], taken: false}));
+  coffees = L.coffees.map(c => ({x: c[0], y: c[1], taken: false}));
+  sprites = L.sprites.map(s => ({x: s[0], y: s[1], taken: false}));
+  const flagY = GROUND_Y - 220;
+  flag = { x: L.flagX, y: flagY, poleH: 220, slidDown: false, slideT: 0 };
+  castle = { x: L.castleX };
+  LEVEL_END = L.castleX + 200;
+  // Reset boss state if this level has one
+  if (L.boss) {
+    L.boss.x = L.boss.spawnX;
+    L.boss.hp = L.boss.maxHp;
+    L.boss.inv = 0;
+    L.boss.dead = false;
+    L.boss.frame = 0;
+    L.boss.chargeTimer = 180;
+    L.boss.charging = false;
+    L.boss.chargeDuration = 0;
+    L.boss.chargeDir = -1;
+  }
+}
+
+loadLevel(0);
+let levelDisplayTimer = 120;
+
+
+// ---------- Player ----------
+let player;
+function resetPlayer() {
+  player = {
+    x: 80, y: GROUND_Y - 30,
+    w: 22, h: 30,
+    vx: 0, vy: 0,
+    onGround: false,
+    facing: 1,
+    growLevel: 0,    // 0=small, 1=big, 2=mega (crown). Max 2 grows.
+    big: false,      // kept for legacy checks; mirrors growLevel > 0
+    shieldTimer: 0,  // coffee invincibility (frames, ~600 = 10s)
+    flyTimer: 0,     // sprite flying (frames, ~480 = 8s)
+    inv: 0,
+    walkAnim: 0,
+    dead: false,
+    deadTimer: 0,
+    winTimer: 0,
+    grabbedPole: false,
+  };
+}
+
+// ---------- Particles & popups ----------
+const particles = [];
+const popups = [];
+function burst(x, y, color, count, speed) {
+  count = count || 12; speed = speed || 3;
+  for (let i = 0; i < count; i++) {
+    const a = (i / count) * Math.PI * 2 + Math.random() * 0.5;
+    const s = speed * (0.6 + Math.random() * 0.6);
+    particles.push({
+      x, y,
+      vx: Math.cos(a) * s,
+      vy: Math.sin(a) * s - 1.5,
+      life: 30 + Math.random() * 20,
+      max: 30 + Math.random() * 20,
+      color,
+      size: 2 + Math.random() * 2,
+    });
+  }
+}
+function popup(x, y, text, color) {
+  popups.push({ x, y, text, color: color || "#fff", life: 40 });
+}
+
+// ---------- Camera ----------
+const cam = { x: 0, shake: 0 };
+
+// ---------- Game state ----------
+let score = 0;
+let lives = 1;
+let state = "title";
+function restart() {
+  resetPlayer();
+  player.inv = 60; // brief safety window so the player can orient after restart
+  loadLevel(currentLevel); // R restarts the CURRENT level (use loadLevel(0) for level 1)
+  cam.x = 0; cam.shake = 0;
+  particles.length = 0; popups.length = 0;
+  score = 0; lives = 1;
+  state = "playing";
+  levelDisplayTimer = 120;
+}
+
+// ---------- Collision helpers ----------
+function rectsOverlap(a, b) {
+  return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+}
+function collidePlatformsSides(rect) {
+  for (const p of platforms) {
+    const pr = { x: p.x, y: p.y, w: p.w, h: 14 };
+    if (!rectsOverlap(rect, pr)) continue;
+    const overlapL = (rect.x + rect.w) - pr.x;
+    const overlapR = (pr.x + pr.w) - rect.x;
+    if (overlapL < overlapR) rect.x -= overlapL;
+    else { rect.x += overlapR; rect.vx = 0; }
+  }
+}
+function resolveEnemyBase(e) {
+  // Enemies only walk on ground segments. Platforms are for the player.
+  for (const g of ground) {
+    if (e.x + 14 > g.x && e.x + 14 < g.x + g.w) return { isGround: true, top: GROUND_Y };
+  }
+  return null;
+}
+
+// ---------- Physics ----------
+const GRAV = 0.55;
+const JUMP_V = -12.2;
+const MOVE_ACC = 0.55;
+const MAX_VX = 4.2;
+const FRICTION = 0.82;
+
+function update() {
+  // particles
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx; p.y += p.vy;
+    p.vy += 0.25;
+    p.life--;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+  for (let i = popups.length - 1; i >= 0; i--) {
+    popups[i].y -= 0.6;
+    popups[i].life--;
+    if (popups[i].life <= 0) popups.splice(i, 1);
+  }
+  if (cam.shake > 0) cam.shake *= 0.85;
+
+  if (state === "title") return;
+
+  if (state === "playing") {
+    // horizontal input
+    let ax = 0;
+    if (keys["arrowleft"]  || keys["a"]) ax -= MOVE_ACC;
+    if (keys["arrowright"] || keys["d"]) ax += MOVE_ACC;
+    player.vx += ax;
+    if (ax === 0) player.vx *= FRICTION;
+    if (player.vx >  MAX_VX) player.vx =  MAX_VX;
+    if (player.vx < -MAX_VX) player.vx = -MAX_VX;
+    if (Math.abs(player.vx) < 0.05) player.vx = 0;
+    if (ax !== 0) {
+      player.facing = ax > 0 ? 1 : -1;
+      if (player.onGround) player.walkAnim += 0.25;
+    }
+
+    // jump
+    if (player.flyTimer > 0) {
+      // Sprite power-up: free vertical movement, no gravity
+      player.flyTimer--;
+      if (keys[" "] || keys["arrowup"] || keys["w"]) {
+        player.vy = -5;
+      } else if (keys["arrowdown"] || keys["s"]) {
+        player.vy = 5;
+      } else {
+        player.vy = 0;
+      }
+    } else {
+      const jumpKey = keys[" "] || keys["arrowup"] || keys["w"];
+      if (jumpKey && player.onGround) {
+        player.vy = JUMP_V;
+        player.onGround = false;
+        sfx.jump();
+      }
+      if (!jumpKey && player.vy < -4) player.vy = -4;
+      player.vy += GRAV;
+      if (player.vy > 14) player.vy = 14;
+    }
+
+    // move X
+    player.x += player.vx;
+    if (player.x < 0) { player.x = 0; player.vx = 0; }
+    if (player.x + player.w > LEVEL_END) player.x = LEVEL_END - player.w;
+    collidePlatformsSides({ x: player.x, y: player.y, w: player.w, h: player.h, vx: player.vx });
+
+    // move Y
+    player.y += player.vy;
+    player.onGround = false;
+
+    // land on ground segments
+    for (const g of ground) {
+      const inX = player.x + player.w > g.x && player.x < g.x + g.w;
+      if (!inX) continue;
+      if (player.vy >= 0 && player.y + player.h >= GROUND_Y && player.y + player.h <= GROUND_Y + player.vy + 6) {
+        player.y = GROUND_Y - player.h;
+        player.vy = 0;
+        player.onGround = true;
+      }
+    }
+    // land on platforms
+    for (const p of platforms) {
+      const inX = player.x + player.w > p.x && player.x < p.x + p.w;
+      if (!inX) continue;
+      if (player.vy >= 0 && player.y + player.h >= p.y && player.y + player.h <= p.y + player.vy + 8) {
+        player.y = p.y - player.h;
+        player.vy = 0;
+        player.onGround = true;
+      }
+    }
+
+    // pit death
+    if (player.y > H + 60) die(true);
+
+    // cola pickup
+    for (const c of colas) {
+      if (c.taken) continue;
+      const r = { x: c.x, y: c.y, w: 22, h: 30 };
+      if (rectsOverlap({ x: player.x, y: player.y, w: player.w, h: player.h }, r)) {
+        c.taken = true;
+        score += 1000;
+        lives += 1;
+        if (player.growLevel < 2) {
+          const oldBottom = player.y + player.h;
+          player.growLevel++;
+          player.big = true;
+          if (player.growLevel === 1) {
+            // small -> big: taller hitbox, keep feet on ground
+            player.h = 48;
+            player.w = 30;
+            player.y = oldBottom - player.h;
+          }
+          // growLevel 2: same hitbox, just add a crown visually
+          popup(c.x, c.y - 8, "GROW!  +1000  +1 LIFE", "#ffe26a");
+        } else {
+          popup(c.x, c.y - 8, "+1000  +1 LIFE", "#ffe26a");
+        }
+        burst(c.x + 11, c.y + 15, "#ff5a4d", 14, 3.5);
+        burst(c.x + 11, c.y + 15, "#fff", 8, 2.5);
+        sfx.powerup();
+      }
+    }
+    // coffee pickup: 10 seconds of invincibility
+    for (const c of coffees) {
+      if (c.taken) continue;
+      const r = { x: c.x, y: c.y, w: 22, h: 30 };
+      if (rectsOverlap({ x: player.x, y: player.y, w: player.w, h: player.h }, r)) {
+        c.taken = true;
+        score += 500;
+        player.shieldTimer = 600; // 10s @ 60fps
+        popup(c.x, c.y - 8, "SHIELD!  10s", "#7ad7ff");
+        burst(c.x + 11, c.y + 15, "#7ad7ff", 14, 3.5);
+        burst(c.x + 11, c.y + 15, "#fff", 8, 2.5);
+        sfx.powerup();
+      }
+    }
+    // sprite pickup: 8 seconds of flying
+    for (const s of sprites) {
+      if (s.taken) continue;
+      const r = { x: s.x, y: s.y, w: 22, h: 30 };
+      if (rectsOverlap({ x: player.x, y: player.y, w: player.w, h: player.h }, r)) {
+        s.taken = true;
+        score += 500;
+        player.flyTimer = 480; // 8s @ 60fps
+        popup(s.x, s.y - 8, "FLY!  8s", "#5ecb5e");
+        burst(s.x + 11, s.y + 15, "#5ecb5e", 14, 3.5);
+        burst(s.x + 11, s.y + 15, "#fff", 8, 2.5);
+        sfx.powerup();
+      }
+    }
+
+    // enemies
+    for (const e of enemies) {
+      if (e.dead) {
+        e.deadT++;
+        if (e.deadT > 30) e.x = -9999;
+        continue;
+      }
+      e.x += e.dir * 1.1;
+      if (e.x < e.minX) { e.x = e.minX; e.dir = 1; }
+      if (e.x + 28 > e.maxX) { e.x = e.maxX - 28; e.dir = -1; }
+      e.frame += 0.12;
+      // Gravity-based physics: enemies fall smoothly when stepping off ledges
+      // and land on the next ground segment. No teleporting.
+      e.vy += 0.35;
+      e.y += e.vy;
+      // Enemies die when they fall into a gap instead of walking across
+      if (e.y > H + 60) { e.dead = true; e.deadT = 30; continue; }
+      const base = resolveEnemyBase(e);
+      if (base && e.vy >= 0 && e.y + 28 >= base.top) {
+        e.y = base.top - 28;
+        e.vy = 0;
+      }
+
+      // collision with player
+      const er = { x: e.x, y: e.y, w: 28, h: 28 };
+      const pr = { x: player.x, y: player.y, w: player.w, h: player.h };
+      if (rectsOverlap(pr, er) && !player.grabbedPole) {
+        const playerFeet = player.y + player.h;
+        const enemyTop = e.y;
+        if (player.vy > 0 && playerFeet - player.vy <= enemyTop + 6) {
+          e.dead = true; e.deadT = 0;
+          player.vy = -8;
+          score += 200;
+          popup(e.x, e.y - 6, "+200", "#ffe26a");
+          burst(e.x + 14, e.y + 14, "#ff5a4d", 10, 2.8);
+          sfx.stomp();
+        } else if (player.shieldTimer > 0) {
+          // coffee shield: destroy enemy on contact (no bounce)
+          e.dead = true; e.deadT = 0;
+          score += 200;
+          popup(e.x, e.y - 6, "+200", "#7ad7ff");
+          burst(e.x + 14, e.y + 14, "#7ad7ff", 10, 2.8);
+          sfx.stomp();
+        } else if (player.inv <= 0) {
+          hitPlayer();
+        }
+      }
+    }
+
+    // Boss update
+    if (levels[currentLevel].boss) {
+      updateBoss(levels[currentLevel].boss);
+    }
+    // flagpole
+    if (!flag.slidDown) {
+      const poleRect = { x: flag.x - 6, y: flag.y, w: 12, h: flag.poleH };
+      if (rectsOverlap({ x: player.x, y: player.y, w: player.w, h: player.h }, poleRect)) {
+        flag.slidDown = true;
+        player.grabbedPole = true;
+        player.vx = 0;
+      }
+    }
+    if (flag.slidDown) {
+      flag.slideT += 0.5;
+      player.x = flag.x - player.w / 2 + 4;
+      const targetY = GROUND_Y - player.h;
+      player.y += (targetY - player.y) * 0.18;
+      player.vy = 0;
+      if (Math.abs(player.y - targetY) < 1) {
+        player.y = targetY;
+        state = "win";
+        sfx.win();
+      }
+    }
+
+    if (player.inv > 0) player.inv--;
+    if (player.shieldTimer > 0) player.shieldTimer--;
+
+    // camera
+    const targetCam = player.x - W * 0.4;
+    cam.x += (targetCam - cam.x) * 0.12;
+    if (cam.x < 0) cam.x = 0;
+    if (cam.x > LEVEL_END - W) cam.x = LEVEL_END - W;
+  }
+  else if (state === "dying") {
+    player.vy += GRAV * 0.7;
+    player.y += player.vy;
+    player.deadTimer++;
+    cam.x += 1.5;
+    if (player.deadTimer > 110) {
+      state = "dead";
+    }
+  }
+  else if (state === "win") {
+    player.winTimer++;
+    if (player.winTimer % 6 === 0) {
+      const palette = ["#ff5a4d","#ffe26a","#7ad7ff","#7aff9d"];
+      burst(player.x + 14, player.y, palette[Math.floor(player.winTimer / 6) % 4], 8, 2.2);
+    }
+    if (player.winTimer > 180) { // 3 seconds of celebration
+      if (currentLevel < levels.length - 1) {
+        // Advance to next level
+        currentLevel++;
+        loadLevel(currentLevel);
+        resetPlayer();
+        player.inv = 60;
+        cam.x = 0; cam.shake = 0;
+        particles.length = 0; popups.length = 0;
+        // 10% score bonus for completing a level
+        score = Math.floor(score * 1.1);
+        levelDisplayTimer = 120;
+        state = "playing";
+      } else {
+        // Final level complete
+        state = "gameClear";
+      }
+    }
+  }
+  else if (state === "gameClear") {
+    // persistent celebration; player can press R to restart from level 0
+  }
+}
+
+function hitPlayer() {
+  if (player.shieldTimer > 0) return; // coffee shield absorbs the hit
+  if (player.growLevel > 0) {
+    const oldBottom = player.y + player.h;
+    player.growLevel--;
+    if (player.growLevel === 1) {
+      // 2 -> 1: same hitbox, crown disappears
+    } else {
+      // 1 -> 0: shrink
+      player.h = 30;
+      player.w = 22;
+      player.y = oldBottom - player.h;
+    }
+    player.big = player.growLevel > 0;
+    player.inv = 90;
+    cam.shake = 6;
+    sfx.shrink();
+  } else {
+    die(false);
+  }
+}
+function die(fell) {
+  if (player.dead || state !== "playing") return;
+  state = "dying";
+  player.dead = true;
+  player.deadTimer = 0;
+  player.vx = 0;
+  player.vy = fell ? 2 : -11;
+  cam.shake = 10;
+  sfx.death();
+  lives = Math.max(0, lives - 1);
+}
+
+// ============================================================
+//  Rendering
+// ============================================================
+function drawBackground() {
+  const sky = levels[currentLevel].sky;
+  const grd = ctx.createLinearGradient(0, 0, 0, H);
+  grd.addColorStop(0,    sky[0]);
+  grd.addColorStop(0.45, sky[1]);
+  grd.addColorStop(1,    sky[2]);
+  ctx.fillStyle = grd;
+  ctx.fillRect(0, 0, W, H);
+
+  drawMountains(0.2, "#b06a55", 0.6, 220);
+  drawMountains(0.35, "#7e3d56", 0.4, 200);
+  drawClouds(0.4);
+
+  ctx.save();
+  const sunX = 700 - cam.x * 0.05;
+  ctx.fillStyle = "#fff2b8";
+  ctx.beginPath(); ctx.arc(sunX, 120, 60, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "rgba(255,242,184,0.35)";
+  ctx.beginPath(); ctx.arc(sunX, 120, 90, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+function drawMountains(parallax, color, alpha, baseY) {
+  ctx.save();
+  ctx.fillStyle = color;
+  ctx.globalAlpha = alpha;
+  const off = -((cam.x * parallax) % 400);
+  for (let i = -1; i < 4; i++) {
+    const x = i * 400 + off;
+    ctx.beginPath();
+    ctx.moveTo(x, baseY + 80);
+    ctx.lineTo(x + 100, baseY - 30);
+    ctx.lineTo(x + 200, baseY - 70);
+    ctx.lineTo(x + 300, baseY - 20);
+    ctx.lineTo(x + 400, baseY + 80);
+    ctx.closePath();
+    ctx.fill();
+  }
+  ctx.restore();
+}
+function drawClouds(parallax) {
+  ctx.save();
+  const off = -((cam.x * parallax) % 600);
+  for (let i = -1; i < 3; i++) {
+    const x = i * 600 + off + 80;
+    drawCloud(x, 90);
+    drawCloud(x + 220, 140);
+    drawCloud(x + 460, 70);
+  }
+  ctx.restore();
+}
+function drawCloud(x, y) {
+  ctx.fillStyle = "rgba(255,250,235,0.85)";
+  const bumps = [[0,0,22],[18,-8,18],[38,-2,22],[56,-6,16]];
+  for (const [dx, dy, r] of bumps) {
+    ctx.beginPath(); ctx.arc(x + dx, y + dy, r, 0, Math.PI * 2); ctx.fill();
+  }
+}
+function drawGround() {
+  for (const g of ground) {
+    const x0 = g.x - cam.x;
+    if (x0 + g.w < -10 || x0 > W + 10) continue;
+    ctx.fillStyle = "#3aa14a";
+    ctx.fillRect(x0, GROUND_Y, g.w, 8);
+    ctx.fillStyle = "#5ecb5e";
+    for (let i = 0; i < g.w; i += 8) ctx.fillRect(x0 + i, GROUND_Y, 4, 3);
+    ctx.fillStyle = "#8a4a2a";
+    ctx.fillRect(x0, GROUND_Y + 8, g.w, H - GROUND_Y - 8);
+    ctx.fillStyle = "#a35a32";
+    for (let i = 6; i < g.w; i += 28) {
+      ctx.fillRect(x0 + i, GROUND_Y + 18, 10, 6);
+      ctx.fillRect(x0 + i + 12, GROUND_Y + 38, 14, 6);
+    }
+    ctx.fillStyle = "#6e3a20";
+    for (let i = 0; i < g.w; i += 36) {
+      ctx.fillRect(x0 + i + 4, GROUND_Y + 60, 8, 4);
+      ctx.fillRect(x0 + i + 18, GROUND_Y + 90, 6, 4);
+    }
+  }
+}
+function drawPlatforms() {
+  for (const p of platforms) {
+    const x0 = p.x - cam.x;
+    if (x0 + p.w < -10 || x0 > W + 10) continue;
+    ctx.fillStyle = "#c66a3a";
+    ctx.fillRect(x0, p.y, p.w, 14);
+    ctx.fillStyle = "#8a4520";
+    ctx.fillRect(x0, p.y + 10, p.w, 4);
+    ctx.fillStyle = "#5a2c10";
+    for (let i = 0; i < p.w; i += 18) ctx.fillRect(x0 + i, p.y, 2, 14);
+    ctx.fillRect(x0, p.y + 6, p.w, 1);
+  }
+}
+function drawCola(x, y, t) {
+  x -= cam.x;
+  const bob = Math.sin(t * 0.008) * 1.5;
+  y += bob;
+  ctx.fillStyle = "#cc1f1f";
+  ctx.fillRect(x + 3, y + 4, 16, 24);
+  ctx.fillStyle = "#ff5a4d";
+  ctx.fillRect(x + 5, y + 6, 3, 20);
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(x + 2, y + 12, 18, 10);
+  ctx.fillStyle = "#cc1f1f";
+  ctx.font = "bold 7px monospace";
+  ctx.textAlign = "center";
+  ctx.fillText("COLA", x + 11, y + 20);
+  ctx.fillStyle = "#7a0f0f";
+  ctx.fillRect(x + 2, y + 2, 18, 3);
+  ctx.fillRect(x + 2, y + 28, 18, 3);
+  ctx.fillStyle = "rgba(255,255,255,0.6)";
+  ctx.fillRect(x + 14, y + 6, 2, 6);
+}
+function drawCoffee(x, y, t) {
+  x -= cam.x;
+  const bob = Math.sin(t * 0.008 + 1.5) * 1.5;
+  y += bob;
+  // steam wisps
+  ctx.fillStyle = "rgba(255,255,255,0.7)";
+  ctx.fillRect(x + 7,  y - 8, 2, 6);
+  ctx.fillRect(x + 12, y - 11, 2, 8);
+  ctx.fillRect(x + 17, y - 7, 2, 5);
+  // cup body
+  ctx.fillStyle = "#6b3410";
+  ctx.fillRect(x + 2, y + 6, 20, 22);
+  // coffee surface
+  ctx.fillStyle = "#3a1a0a";
+  ctx.fillRect(x + 3, y + 6, 18, 3);
+  // cup rim
+  ctx.fillStyle = "#8a4520";
+  ctx.fillRect(x + 1, y + 4, 22, 3);
+  // handle
+  ctx.fillStyle = "#6b3410";
+  ctx.fillRect(x + 22, y + 12, 4, 10);
+  // highlight
+  ctx.fillStyle = "#a35a32";
+  ctx.fillRect(x + 4, y + 10, 3, 14);
+  // label
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(x + 2, y + 16, 20, 8);
+  ctx.fillStyle = "#6b3410";
+  ctx.font = "bold 7px monospace";
+  ctx.textAlign = "center";
+  ctx.fillText("JAVA", x + 12, y + 22);
+}
+function drawSprite(x, y, t) {
+  x -= cam.x;
+  const bob = Math.sin(t * 0.008 + 3) * 1.5;
+  y += bob;
+  ctx.fillStyle = "#2ea84a";
+  ctx.fillRect(x + 3, y + 4, 16, 24);
+  ctx.fillStyle = "#5ecb5e";
+  ctx.fillRect(x + 5, y + 6, 3, 20);
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(x + 2, y + 12, 18, 10);
+  ctx.fillStyle = "#2ea84a";
+  ctx.font = "bold 7px monospace";
+  ctx.textAlign = "center";
+  ctx.fillText("SPRITE", x + 11, y + 20);
+  ctx.fillStyle = "#1a6b2a";
+  ctx.fillRect(x + 2, y + 2, 18, 3);
+  ctx.fillRect(x + 2, y + 28, 18, 3);
+  ctx.fillStyle = "rgba(255,255,255,0.6)";
+  ctx.fillRect(x + 14, y + 6, 2, 6);
+}
+function drawEnemy(e) {
+  if (e.dead) {
+    ctx.fillStyle = "#7a2a3a";
+    ctx.fillRect(e.x - cam.x + 4, e.y + 22, 20, 6);
+    ctx.fillStyle = "#ff5a4d";
+    ctx.fillRect(e.x - cam.x + 4, e.y + 22, 6, 6);
+    return;
+  }
+  const x0 = e.x - cam.x;
+  const walk = Math.floor(e.frame) % 2;
+  ctx.fillStyle = "#a8334a";
+  ctx.fillRect(x0 + 2, e.y + 4, 24, 14);
+  ctx.beginPath();
+  ctx.fillStyle = "#a8334a";
+  ctx.arc(x0 + 14, e.y + 4, 12, Math.PI, 0);
+  ctx.fill();
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(x0 + 6, e.y + 4, 4, 4);
+  ctx.fillRect(x0 + 18, e.y + 4, 4, 4);
+  ctx.fillRect(x0 + 12, e.y + 1, 3, 3);
+  ctx.fillStyle = "#f4c2a1";
+  ctx.fillRect(x0 + 2, e.y + 14, 24, 10);
+  ctx.fillStyle = "#1a0f24";
+  ctx.fillRect(x0 + 8, e.y + 17, 2, 3);
+  ctx.fillRect(x0 + 18, e.y + 17, 2, 3);
+  ctx.fillRect(x0 + 7, e.y + 15, 4, 1);
+  ctx.fillRect(x0 + 17, e.y + 15, 4, 1);
+  ctx.fillStyle = "#3a1a14";
+  if (walk) {
+    ctx.fillRect(x0 + 4, e.y + 24, 6, 4);
+    ctx.fillRect(x0 + 18, e.y + 24, 6, 4);
+  } else {
+    ctx.fillRect(x0 + 8, e.y + 24, 12, 4);
+  }
+}
+function drawPlayer() {
+  if (player.dead && state === "dying") {
+    ctx.save();
+    ctx.translate(player.x - cam.x + player.w / 2, player.y + player.h / 2);
+    ctx.rotate(Math.PI);
+    drawCharacter(0, 0, player.growLevel, true);
+    ctx.restore();
+    return;
+  }
+  if (player.inv > 0 && Math.floor(player.inv / 4) % 2 === 0) return;
+  // coffee shield aura
+  if (player.shieldTimer > 0) {
+    ctx.save();
+    const pulse = 0.35 + 0.2 * Math.sin(performance.now() * 0.01);
+    ctx.globalAlpha = pulse;
+    ctx.fillStyle = "#7ad7ff";
+    ctx.beginPath();
+    ctx.arc(player.x - cam.x + player.w/2, player.y + player.h/2, Math.max(player.w, player.h) * 0.75, 0, Math.PI*2);
+    ctx.fill();
+    ctx.restore();
+  }
+  // fly aura: small wing puffs
+  if (player.flyTimer > 0) {
+    const px = player.x - cam.x;
+    const py = player.y;
+    const w = player.w;
+    const flap = Math.sin(performance.now() * 0.015) * 2;
+    ctx.fillStyle = "rgba(94,203,94,0.55)";
+    ctx.beginPath();
+    ctx.ellipse(px - 2,      py + 8 + flap, 5, 3,  0.4, 0, Math.PI*2);
+    ctx.ellipse(px + w + 2,  py + 8 - flap, 5, 3, -0.4, 0, Math.PI*2);
+    ctx.fill();
+  }
+  drawCharacter(player.x - cam.x, player.y, player.growLevel, false);
+}
+function drawCharacter(sx, sy, big, isDead) {
+  // 3rd arg is growLevel (0=small, 1=big, 2=mega with crown). 4th arg is isDead.
+  // The named `big` param receives the numeric growLevel; truthy check works
+  // because 0 is falsy and 1/2 are truthy.
+  const growLevel = big;
+  const w = big ? 30 : 22;
+  const h = big ? 48 : 30;
+  // big character is 48px tall, 18px taller than small. Keep feet on the ground
+  // by shifting the visual down by 4 so the shoes land at sy+46, just inside the hitbox.
+  const offY = big ? 4 : 0;
+  if (!isDead) {
+    ctx.fillStyle = "rgba(0,0,0,0.25)";
+    ctx.beginPath(); ctx.ellipse(sx + w/2, sy + h + 4, w*0.45, 3, 0, 0, Math.PI*2); ctx.fill();
+  }
+  // crown for growLevel 2
+  if (growLevel >= 2) {
+    const cy = sy - 14 + offY;
+    ctx.fillStyle = "#ffd700";
+    ctx.fillRect(sx + 4, cy, 22, 4);
+    ctx.fillRect(sx + 4, cy - 3, 4, 3);
+    ctx.fillRect(sx + 13, cy - 4, 4, 4);
+    ctx.fillRect(sx + 22, cy - 3, 4, 3);
+    // jewels
+    ctx.fillStyle = "#ff5a4d";
+    ctx.fillRect(sx + 5, cy - 2, 2, 2);
+    ctx.fillStyle = "#7ad7ff";
+    ctx.fillRect(sx + 14, cy - 3, 2, 2);
+    ctx.fillStyle = "#ff5a4d";
+    ctx.fillRect(sx + 23, cy - 2, 2, 2);
+    // base band
+    ctx.fillStyle = "#c8a020";
+    ctx.fillRect(sx + 4, cy + 4, 22, 2);
+  }
+  // hat
+  ctx.fillStyle = "#d63a3a";
+  if (big) {
+    ctx.fillRect(sx + 4, sy - 6 + offY, 22, 6);
+    ctx.fillRect(sx + 8, sy - 10 + offY, 14, 6);
+    ctx.fillRect(sx + 0, sy - 2 + offY, 12, 3);
+  } else {
+    ctx.fillRect(sx + 3, sy - 4, 16, 5);
+    ctx.fillRect(sx + 6, sy - 7, 10, 4);
+    ctx.fillRect(sx - 1, sy - 1, 9, 2);
+  }
+  // face
+  ctx.fillStyle = "#f4c2a1";
+  if (big) ctx.fillRect(sx + 6, sy + 0 + offY, 18, 12);
+  else ctx.fillRect(sx + 5, sy + 1, 12, 8);
+  // eyes
+  ctx.fillStyle = "#1a0f24";
+  if (big) {
+    if (player.facing > 0) ctx.fillRect(sx + 17, sy + 3 + offY, 2, 4);
+    else ctx.fillRect(sx + 11, sy + 3 + offY, 2, 4);
+  } else {
+    if (player.facing > 0) ctx.fillRect(sx + 12, sy + 3, 2, 3);
+    else ctx.fillRect(sx + 8, sy + 3, 2, 3);
+  }
+  // mustache
+  ctx.fillStyle = "#5e2c0d";
+  if (big) ctx.fillRect(sx + 9, sy + 8 + offY, 12, 2);
+  else ctx.fillRect(sx + 7, sy + 6, 8, 1);
+  // body
+  ctx.fillStyle = "#2e5cb8";
+  if (big) {
+    ctx.fillRect(sx + 3, sy + 12 + offY, 24, 16);
+    ctx.fillStyle = "#d63a3a";
+    ctx.fillRect(sx + 3, sy + 12 + offY, 4, 4);
+    ctx.fillRect(sx + 23, sy + 12 + offY, 4, 4);
+    ctx.fillStyle = "#f4c2a1";
+    ctx.fillRect(sx - 1, sy + 14 + offY, 4, 8);
+    ctx.fillRect(sx + 27, sy + 14 + offY, 4, 8);
+  } else {
+    ctx.fillRect(sx + 3, sy + 9, 16, 11);
+    ctx.fillStyle = "#f4c2a1";
+    ctx.fillRect(sx - 1, sy + 11, 4, 6);
+    ctx.fillRect(sx + 19, sy + 11, 4, 6);
+  }
+  // legs
+  const walking = player.onGround && Math.abs(player.vx) > 0.2;
+  const legFrame = Math.floor(player.walkAnim) % 2;
+  if (big) {
+    ctx.fillStyle = "#2e5cb8";
+    if (player.onGround) {
+      if (!walking) {
+        ctx.fillRect(sx + 6, sy + 28 + offY, 8, 10);
+        ctx.fillRect(sx + 16, sy + 28 + offY, 8, 10);
+      } else if (legFrame === 0) {
+        ctx.fillRect(sx + 4, sy + 28 + offY, 8, 10);
+        ctx.fillRect(sx + 18, sy + 28 + offY, 8, 10);
+      } else {
+        ctx.fillRect(sx + 8, sy + 28 + offY, 8, 10);
+        ctx.fillRect(sx + 14, sy + 28 + offY, 8, 10);
+      }
+    } else {
+      ctx.fillRect(sx + 5, sy + 28 + offY, 8, 8);
+      ctx.fillRect(sx + 17, sy + 28 + offY, 8, 8);
+    }
+    ctx.fillStyle = "#5e2c0d";
+    if (player.onGround) {
+      ctx.fillRect(sx + 4, sy + 38 + offY, 10, 4);
+      ctx.fillRect(sx + 16, sy + 38 + offY, 10, 4);
+    } else {
+      ctx.fillRect(sx + 3, sy + 36 + offY, 10, 4);
+      ctx.fillRect(sx + 17, sy + 36 + offY, 10, 4);
+    }
+  } else {
+    ctx.fillStyle = "#2e5cb8";
+    if (player.onGround) {
+      if (!walking) {
+        ctx.fillRect(sx + 5, sy + 20, 5, 6);
+        ctx.fillRect(sx + 12, sy + 20, 5, 6);
+      } else if (legFrame === 0) {
+        ctx.fillRect(sx + 3, sy + 20, 5, 6);
+        ctx.fillRect(sx + 14, sy + 20, 5, 6);
+      } else {
+        ctx.fillRect(sx + 7, sy + 20, 5, 6);
+        ctx.fillRect(sx + 10, sy + 20, 5, 6);
+      }
+    } else {
+      ctx.fillRect(sx + 4, sy + 20, 5, 5);
+      ctx.fillRect(sx + 13, sy + 20, 5, 5);
+    }
+    ctx.fillStyle = "#5e2c0d";
+    if (player.onGround) {
+      ctx.fillRect(sx + 3, sy + 25, 7, 3);
+      ctx.fillRect(sx + 12, sy + 25, 7, 3);
+    } else {
+      ctx.fillRect(sx + 2, sy + 24, 7, 3);
+      ctx.fillRect(sx + 13, sy + 24, 7, 3);
+    }
+  }
+}
+function drawFlag() {
+  const x0 = flag.x - cam.x;
+  if (x0 < -50 || x0 > W + 50) return;
+  ctx.fillStyle = "#dcdcdc";
+  ctx.fillRect(x0 - 2, flag.y, 4, flag.poleH);
+  ctx.fillStyle = "#ffe26a";
+  ctx.beginPath(); ctx.arc(x0, flag.y - 4, 6, 0, Math.PI*2); ctx.fill();
+  const t = performance.now() * 0.005;
+  const wave = Math.sin(t) * 2;
+  ctx.fillStyle = "#7ad7ff";
+  ctx.beginPath();
+  ctx.moveTo(x0 + 2, flag.y + 8);
+  ctx.lineTo(x0 + 30 + wave, flag.y + 18);
+  ctx.lineTo(x0 + 2, flag.y + 28);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = "#a8e5ff";
+  ctx.beginPath();
+  ctx.moveTo(x0 + 2, flag.y + 8);
+  ctx.lineTo(x0 + 16 + wave * 0.5, flag.y + 13);
+  ctx.lineTo(x0 + 2, flag.y + 18);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = "#3aa14a";
+  ctx.fillRect(x0 - 8, GROUND_Y - 8, 16, 8);
+}
+function drawCastle() {
+  const x0 = castle.x - cam.x;
+  if (x0 < -200 || x0 > W + 50) return;
+  ctx.fillStyle = "#e8c890";
+  ctx.fillRect(x0, GROUND_Y - 110, 140, 110);
+  for (let i = 0; i < 5; i++) ctx.fillRect(x0 + i * 28, GROUND_Y - 130, 22, 20);
+  ctx.fillStyle = "#5a2c10";
+  ctx.fillRect(x0 + 50, GROUND_Y - 70, 40, 70);
+  ctx.beginPath(); ctx.arc(x0 + 70, GROUND_Y - 70, 20, Math.PI, 0); ctx.fill();
+  ctx.fillStyle = "#7ad7ff";
+  ctx.fillRect(x0 + 14, GROUND_Y - 90, 14, 14);
+  ctx.fillRect(x0 + 112, GROUND_Y - 90, 14, 14);
+  ctx.fillStyle = "#5a2c10";
+  ctx.fillRect(x0 + 20, GROUND_Y - 90, 2, 14);
+  ctx.fillRect(x0 + 14, GROUND_Y - 84, 14, 2);
+  ctx.fillRect(x0 + 118, GROUND_Y - 90, 2, 14);
+  ctx.fillRect(x0 + 112, GROUND_Y - 84, 14, 2);
+}
+function drawHUD() {
+  ctx.fillStyle = "rgba(26,15,36,0.55)";
+  ctx.fillRect(0, 0, W, 38);
+  // Level indicator (top-left)
+  ctx.fillStyle = "#fff";
+  ctx.font = "bold 14px 'Courier New', monospace";
+  ctx.textAlign = "left";
+  ctx.fillText("LV " + (currentLevel + 1) + "/" + levels.length, 16, 14);
+  ctx.fillStyle = "#ffe26a";
+  ctx.font = "bold 18px 'Courier New', monospace";
+  ctx.fillText("SCORE " + String(score).padStart(6, "0"), 16, 25);
+  ctx.fillText("LIVES " + lives, W/2 - 60, 25);
+  const sizeText = player.growLevel === 0 ? "SMALL" : (player.growLevel === 1 ? "BIG" : "MEGA");
+  ctx.fillText(sizeText, W/2 + 30, 25);
+  let pX = W/2 + 90;
+  if (player.shieldTimer > 0) {
+    ctx.fillStyle = "#7ad7ff";
+    const shieldText = "SHIELD " + Math.ceil(player.shieldTimer / 60) + "s";
+    ctx.fillText(shieldText, pX, 25);
+    // advance by actual rendered width + 14px gap so FLY never overlaps
+    pX += ctx.measureText(shieldText).width + 14;
+  }
+  if (player.flyTimer > 0) {
+    ctx.fillStyle = "#5ecb5e";
+    ctx.fillText("FLY " + Math.ceil(player.flyTimer / 60) + "s", pX, 25);
+  }
+  ctx.fillStyle = "rgba(255,255,255,0.15)";
+  ctx.fillRect(W - 184, 14, 160, 10);
+  const prog = Math.min(1, Math.max(0, (player.x) / LEVEL_END));
+  ctx.fillStyle = "#7ad7ff";
+  ctx.fillRect(W - 184, 14, 160 * prog, 10);
+  ctx.strokeStyle = "#fff";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(W - 184, 14, 160, 10);
+  ctx.fillStyle = "#ffe26a";
+  ctx.font = "10px 'Courier New', monospace";
+  ctx.textAlign = "right";
+  ctx.fillText("FLAG", W - 16, 11);
+}
+function drawParticles() {
+  for (const p of particles) {
+    const a = Math.max(0, p.life / p.max);
+    ctx.globalAlpha = a;
+    ctx.fillStyle = p.color;
+    ctx.fillRect(p.x - cam.x, p.y, p.size, p.size);
+  }
+  ctx.globalAlpha = 1;
+  for (const pp of popups) {
+    ctx.globalAlpha = Math.max(0, pp.life / 40);
+    ctx.fillStyle = pp.color;
+    ctx.font = "bold 12px 'Courier New', monospace";
+    ctx.textAlign = "center";
+    ctx.fillText(pp.text, pp.x - cam.x + 11, pp.y);
+  }
+  ctx.globalAlpha = 1;
+}
+function drawTitleOverlay() {
+  ctx.fillStyle = "rgba(26,15,36,0.55)";
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#ffe26a";
+  ctx.font = "bold 56px 'Courier New', monospace";
+  ctx.fillText("PIXEL RUNNER", W/2, 180);
+  ctx.fillStyle = "#fff";
+  ctx.font = "bold 18px 'Courier New', monospace";
+  ctx.fillText("踩蘑菇 · 喝可乐 · 抵达旗杆", W/2, 220);
+  const lines = [
+    "← →  移动",
+    "SPACE / ↑  跳跃 (按得短跳得矮)",
+    "可乐 变大+1命 (最多2次, 戴皇冠)  ·  咖啡 无敌10秒",
+    "雪碧 飞行8秒 (上下方向键控制)  ·  踩扁敌人 +200",
+    "掉进坑里或被怪物碰到 = GAME OVER",
+  ];
+  ctx.fillStyle = "#e6c8ff";
+  ctx.font = "16px 'Courier New', monospace";
+  lines.forEach((l, i) => ctx.fillText(l, W/2, 290 + i * 26));
+  // Level select buttons
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#fff";
+  ctx.font = "bold 13px 'Courier New', monospace";
+  ctx.fillText("选择关卡 / SELECT LEVEL", W/2, 410);
+  for (const btn of levelButtons) {
+    const L = levels[btn.level];
+    ctx.fillStyle = btn.hovered ? "rgba(122,215,255,0.25)" : "rgba(255,255,255,0.08)";
+    ctx.fillRect(btn.x, btn.y, btn.w, btn.h);
+    ctx.strokeStyle = btn.hovered ? "#7ad7ff" : "#ffe26a";
+    ctx.lineWidth = btn.hovered ? 3 : 2;
+    ctx.strokeRect(btn.x, btn.y, btn.w, btn.h);
+    ctx.fillStyle = "#ffe26a";
+    ctx.font = "bold 15px 'Courier New', monospace";
+    ctx.fillText("LV " + (btn.level + 1), btn.x + btn.w/2, btn.y + 17);
+    ctx.fillStyle = "#fff";
+    ctx.font = "10px 'Courier New', monospace";
+    ctx.fillText(L.name, btn.x + btn.w/2, btn.y + 30);
+    const diff = ["入门", "进阶", "困难", "极难", "专家"][btn.level];
+    ctx.fillStyle = "#7ad7ff";
+    ctx.font = "8px 'Courier New', monospace";
+    ctx.fillText(diff, btn.x + btn.w/2, btn.y + 42);
+  }
+  const pulse = 0.6 + 0.4 * (0.5 + 0.5 * Math.sin(performance.now() * 0.005));
+  ctx.globalAlpha = pulse;
+  ctx.fillStyle = "#7ad7ff";
+  ctx.font = "bold 18px 'Courier New', monospace";
+  ctx.fillText("点击关卡按钮开始 · 或按任意键从第 1 关开始", W/2, 555);
+  ctx.globalAlpha = 1;
+}
+function drawGameOverOverlay() {
+  ctx.fillStyle = "rgba(26,15,36,0.7)";
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#ff5a4d";
+  ctx.font = "bold 60px 'Courier New', monospace";
+  ctx.fillText("GAME OVER", W/2, 260);
+  ctx.fillStyle = "#fff";
+  ctx.font = "bold 22px 'Courier New', monospace";
+  ctx.fillText("SCORE  " + String(score).padStart(6, "0"), W/2, 320);
+  const pulse = 0.5 + 0.5 * Math.sin(performance.now() * 0.005);
+  ctx.globalAlpha = 0.6 + 0.4 * pulse;
+  ctx.fillStyle = "#ffe26a";
+  ctx.font = "bold 20px 'Courier New', monospace";
+  ctx.fillText("按 R 重新开始", W/2, 400);
+  ctx.globalAlpha = 1;
+}
+function drawWinOverlay() {
+  ctx.fillStyle = "rgba(26,15,36,0.55)";
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#ffe26a";
+  ctx.font = "bold 60px 'Courier New', monospace";
+  ctx.fillText(state === "gameClear" ? "GAME CLEAR!" : ("LEVEL " + (currentLevel + 1) + " CLEAR!"), W/2, 220);
+  ctx.fillStyle = "#fff";
+  ctx.font = "bold 22px 'Courier New', monospace";
+  ctx.fillText(state === "gameClear" ? "恭喜通关全部 5 关!" : "你成功抵达了旗杆", W/2, 270);
+  ctx.fillStyle = "#7ad7ff";
+  ctx.fillText("SCORE  " + String(score).padStart(6, "0"), W/2, 320);
+  ctx.fillStyle = "#7aff9d";
+  ctx.fillText("LIVES  " + lives, W/2, 360);
+  const pulse = 0.5 + 0.5 * Math.sin(performance.now() * 0.005);
+  ctx.globalAlpha = 0.6 + 0.4 * pulse;
+  ctx.fillStyle = "#fff";
+  ctx.font = "bold 20px 'Courier New', monospace";
+  ctx.fillText(state === "gameClear" ? "按 R 重新开始" : (currentLevel < levels.length - 1 ? "2 秒后进入下一关…" : "按 R 再玩一次"), W/2, 430);
+  ctx.globalAlpha = 1;
+}
+function drawLevelIntro() {
+  if (levelDisplayTimer <= 0) return;
+  levelDisplayTimer--;
+  const fade = levelDisplayTimer < 30 ? levelDisplayTimer / 30 : 1;
+  ctx.save();
+  ctx.fillStyle = "rgba(26,15,36," + (0.7 * fade) + ")";
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#ffe26a";
+  ctx.font = "bold 64px 'Courier New', monospace";
+  ctx.fillText("LEVEL " + (currentLevel + 1), W/2, H/2 - 20);
+  ctx.fillStyle = "#fff";
+  ctx.font = "bold 24px 'Courier New', monospace";
+  ctx.fillText(levels[currentLevel].name, W/2, H/2 + 28);
+  ctx.fillStyle = "#7ad7ff";
+  ctx.font = "14px 'Courier New', monospace";
+  ctx.fillText("难度 " + ["入门", "进阶", "困难", "极难", "专家", "BOSS"][currentLevel] + "  ·  敌人 ×" + levels[currentLevel].enemies.length, W/2, H/2 + 60);
+  ctx.restore();
+}
+function updateBoss(b) {
+  if (b.dead) return;
+  // Charge attack: periodically rush at the player
+  b.chargeTimer = (b.chargeTimer || 180) - 1;
+  if (b.chargeTimer <= 0) {
+    b.charging = true;
+    b.chargeDuration = 50;
+    b.chargeTimer = 200;
+    // charge toward the player
+    b.chargeDir = (player.x > b.x) ? 1 : -1;
+    b.dir = b.chargeDir;
+  }
+  let speed = 1.0;
+  if (b.charging) {
+    speed = 3.2;
+    b.chargeDuration--;
+    if (b.chargeDuration <= 0) b.charging = false;
+  }
+  b.x += b.dir * speed;
+  if (b.x < b.minX) { b.x = b.minX; b.dir = 1; }
+  if (b.x + 80 > b.maxX) { b.x = b.maxX - 80; b.dir = -1; }
+  b.frame += 0.08;
+  b.y = GROUND_Y - 96;
+  if (b.inv > 0) b.inv--;
+  const br = { x: b.x, y: b.y, w: 80, h: 96 };
+  const pr = { x: player.x, y: player.y, w: player.w, h: player.h };
+  if (rectsOverlap(pr, br) && !player.grabbedPole) {
+    const playerFeet = player.y + player.h;
+    const bossTop = b.y;
+    // Stomp requires: player falling AND was above the boss last frame (strict check)
+    const stompable = player.vy > 0 && playerFeet - player.vy <= bossTop + 4;
+    if (stompable && b.inv <= 0) {
+      // STOMP — player takes no damage, only the boss does
+      b.hp--;
+      b.inv = 50;
+      player.vy = -13;
+      score += 500;
+      const msg = b.hp > 0 ? ("BOSS!  " + b.hp + " HP LEFT") : "BOSS DEFEATED!";
+      popup(b.x + 40, b.y - 14, msg, b.hp > 0 ? "#ff5a4d" : "#ffe26a");
+      burst(b.x + 40, b.y + 48, "#ff5a4d", 20, 5);
+      burst(b.x + 40, b.y + 48, "#ffe26a", 12, 3.5);
+      sfx.stomp();
+      cam.shake = 12;
+      if (b.hp <= 0) {
+        b.dead = true;
+        for (let i = 0; i < 6; i++) {
+          setTimeout(() => {
+            const colors = ["#ff5a4d","#ffe26a","#fff","#ff8c5a","#d63a3a","#ff5a4d"];
+            burst(b.x + 40, b.y + 48, colors[i], 28, 5 + i * 0.3);
+          }, i * 100);
+        }
+        setTimeout(() => { state = "win"; player.winTimer = 0; sfx.win(); }, 700);
+      }
+    } else if (player.shieldTimer > 0 && b.inv <= 0) {
+      // Shield damages boss (no damage to player)
+      b.hp--;
+      b.inv = 50;
+      score += 500;
+      const msg = b.hp > 0 ? ("SHIELD HIT!  " + b.hp + " HP LEFT") : "BOSS DEFEATED!";
+      popup(b.x + 40, b.y - 14, msg, "#7ad7ff");
+      burst(b.x + 40, b.y + 48, "#7ad7ff", 20, 5);
+      sfx.stomp();
+      cam.shake = 10;
+      if (b.hp <= 0) {
+        b.dead = true;
+        for (let i = 0; i < 6; i++) {
+          setTimeout(() => {
+            const colors = ["#7ad7ff","#ffe26a","#fff","#7ad7ff","#5ecb5e","#7ad7ff"];
+            burst(b.x + 40, b.y + 48, colors[i], 28, 5 + i * 0.3);
+          }, i * 100);
+        }
+        setTimeout(() => { state = "win"; player.winTimer = 0; sfx.win(); }, 700);
+      }
+    } else if (!stompable && player.inv <= 0) {
+      // Side contact — player gets hurt
+      hitPlayer();
+    }
+    // If stompable but boss invincible, just bounce off (no damage either way)
+    else if (stompable && b.inv > 0) {
+      player.vy = -8; // small bounce
+    }
+  }
+}
+
+function drawBoss(b) {
+  if (b.dead) return;
+  const x0 = b.x - cam.x;
+  const y0 = b.y;
+  const flashing = b.inv > 0 && Math.floor(b.inv / 4) % 2 === 0;
+  const charging = b.charging;
+  const mainC = flashing ? "#fff" : (charging ? "#ff5a4d" : "#7a1a1a");
+  const lightC = flashing ? "#fff" : (charging ? "#ffe26a" : "#d63a3a");
+  const darkC = flashing ? "#aaa" : "#4a0a0a";
+  // Charge warning aura
+  if (charging) {
+    ctx.save();
+    ctx.globalAlpha = 0.35 + 0.2 * Math.sin(performance.now() * 0.02);
+    ctx.fillStyle = "#ff5a4d";
+    ctx.beginPath();
+    ctx.arc(x0 + 40, y0 + 48, 60, 0, Math.PI*2);
+    ctx.fill();
+    ctx.restore();
+  }
+  // Shadow (bigger)
+  ctx.fillStyle = "rgba(0,0,0,0.4)";
+  ctx.beginPath(); ctx.ellipse(x0 + 40, y0 + 100, 36, 6, 0, 0, Math.PI*2); ctx.fill();
+  // Redstone torch on top
+  ctx.fillStyle = "#5a1a1a";
+  ctx.fillRect(x0 + 38, y0 - 4, 4, 8);
+  ctx.fillStyle = flashing ? "#fff" : "#ff8c5a";
+  ctx.fillRect(x0 + 38, y0 - 8, 4, 6);
+  ctx.fillStyle = "#ffe26a";
+  ctx.fillRect(x0 + 39, y0 - 7, 2, 3);
+  // Main body (taller and wider)
+  ctx.fillStyle = mainC;
+  ctx.fillRect(x0 + 8, y0 + 20, 64, 56);
+  // Redstone ore specks
+  ctx.fillStyle = lightC;
+  ctx.fillRect(x0 + 14, y0 + 26, 8, 8);
+  ctx.fillRect(x0 + 32, y0 + 36, 8, 8);
+  ctx.fillRect(x0 + 54, y0 + 30, 8, 8);
+  ctx.fillRect(x0 + 48, y0 + 52, 8, 8);
+  ctx.fillRect(x0 + 20, y0 + 58, 8, 8);
+  ctx.fillRect(x0 + 36, y0 + 64, 8, 8);
+  // Dark cracks
+  ctx.fillStyle = darkC;
+  ctx.fillRect(x0 + 26, y0 + 30, 3, 3);
+  ctx.fillRect(x0 + 60, y0 + 44, 3, 3);
+  ctx.fillRect(x0 + 38, y0 + 68, 3, 3);
+  // Head (bigger, on top of body)
+  ctx.fillStyle = mainC;
+  ctx.fillRect(x0 + 14, y0 + 4, 52, 20);
+  // Glowing eyes (pulsing, bigger)
+  const eyeGlow = 0.6 + 0.4 * Math.sin(performance.now() * 0.01);
+  ctx.fillStyle = "rgba(255,90,77," + eyeGlow + ")";
+  ctx.fillRect(x0 + 24, y0 + 10, 7, 7);
+  ctx.fillRect(x0 + 49, y0 + 10, 7, 7);
+  ctx.fillStyle = "#ffe26a";
+  ctx.fillRect(x0 + 26, y0 + 12, 3, 3);
+  ctx.fillRect(x0 + 51, y0 + 12, 3, 3);
+  // Angry brows
+  ctx.fillStyle = darkC;
+  ctx.fillRect(x0 + 22, y0 + 7, 8, 2);
+  ctx.fillRect(x0 + 50, y0 + 7, 8, 2);
+  // Mouth (jagged teeth)
+  ctx.fillStyle = "#1a0505";
+  ctx.fillRect(x0 + 28, y0 + 18, 24, 3);
+  ctx.fillStyle = "#fff";
+  for (let i = 0; i < 6; i++) ctx.fillRect(x0 + 30 + i * 4, y0 + 18, 2, 3);
+  // Arms (bigger, bobbing more aggressively)
+  const armBob = Math.sin(performance.now() * 0.008) * 3;
+  ctx.fillStyle = mainC;
+  ctx.fillRect(x0 - 4, y0 + 28 + armBob, 12, 22);
+  ctx.fillRect(x0 + 72, y0 + 28 - armBob, 12, 22);
+  // Claws
+  ctx.fillStyle = lightC;
+  ctx.fillRect(x0 - 4, y0 + 48 + armBob, 12, 4);
+  ctx.fillRect(x0 + 72, y0 + 48 - armBob, 12, 4);
+  // Floating redstone particles (more, bigger)
+  for (let i = 0; i < 6; i++) {
+    const px = x0 + 6 + i * 14 + Math.sin(performance.now() * 0.003 + i) * 6;
+    const py = y0 - 10 - i * 4 + Math.cos(performance.now() * 0.004 + i) * 5;
+    ctx.fillStyle = i % 2 === 0 ? "#ff5a4d" : "#ffe26a";
+    ctx.fillRect(px, py, 3, 3);
+  }
+  // HP bar above head
+  ctx.fillStyle = "rgba(0,0,0,0.7)";
+  ctx.fillRect(x0 + 4, y0 - 20, 72, 8);
+  for (let i = 0; i < b.maxHp; i++) {
+    ctx.fillStyle = b.hp > i ? "#ff5a4d" : "#333";
+    ctx.fillRect(x0 + 6 + i * 22, y0 - 18, 20, 4);
+  }
+  ctx.fillStyle = "#fff";
+  ctx.font = "bold 10px 'Courier New', monospace";
+  ctx.textAlign = "center";
+  ctx.fillText("BOSS", x0 + 40, y0 - 22);
+  // Charge warning text
+  if (charging) {
+    const pulse = 0.5 + 0.5 * Math.sin(performance.now() * 0.02);
+    ctx.fillStyle = "rgba(255,90,77," + (0.7 + 0.3 * pulse) + ")";
+    ctx.font = "bold 14px 'Courier New', monospace";
+    ctx.fillText("CHARGE!", x0 + 40, y0 - 32);
+  }
+}
+
+
+function render(t) {
+  let sx = 0, sy = 0;
+  if (cam.shake > 0.3) {
+    sx = (Math.random() - 0.5) * cam.shake;
+    sy = (Math.random() - 0.5) * cam.shake;
+  }
+  ctx.save();
+  ctx.translate(sx, sy);
+  drawBackground();
+  drawGround();
+  drawPlatforms();
+  for (const c of colas) {
+    if (c.taken) continue;
+    drawCola(c.x, c.y, t);
+  }
+  for (const c of coffees) {
+    if (c.taken) continue;
+    drawCoffee(c.x, c.y, t);
+  }
+  for (const s of sprites) {
+    if (s.taken) continue;
+    drawSprite(s.x, s.y, t);
+  }
+  drawFlag();
+  drawCastle();
+  for (const e of enemies) drawEnemy(e);
+  if (levels[currentLevel].boss) drawBoss(levels[currentLevel].boss);
+  drawPlayer();
+  drawParticles();
+  drawHUD();
+  drawLevelIntro();
+  if (state === "title") drawTitleOverlay();
+  if (state === "dead") drawGameOverOverlay();
+  if (state === "win" || state === "gameClear") drawWinOverlay();
+  ctx.restore();
+}
+
+let last = performance.now();
+function loop(now) {
+  last = now;
+  if (state === "title") {
+    for (const k in keys) { if (keys[k]) { state = "playing"; ensureAudio(); break; } }
+  }
+  update();
+  PixelRunnerMusic.sync({
+    state,
+    level: currentLevel,
+    boss: Boolean(levels[currentLevel].boss),
+  });
+  render(now);
+  requestAnimationFrame(loop);
+}
+resetPlayer();
+requestAnimationFrame(loop);
+// Level select buttons on the title screen (5 in a row, centered)
+function getLevelButtons() {
+  const w = 150, h = 48, gap = 16;
+  const cols = 3;
+  const totalW = cols * w + (cols - 1) * gap;
+  const startX = (W - totalW) / 2;
+  return levels.map((L, i) => {
+    const row = Math.floor(i / cols);
+    const col = i % cols;
+    return {
+      x: startX + col * (w + gap),
+      y: 425 + row * (h + 12),
+      w, h, level: i,
+      hovered: false,
+    };
+  });
+}
+const levelButtons = getLevelButtons();
+function startLevel(n) {
+  currentLevel = n;
+  resetPlayer();
+  loadLevel(currentLevel);
+  player.inv = 60;
+  cam.x = 0; cam.shake = 0;
+  particles.length = 0; popups.length = 0;
+  score = 0; lives = 1;
+  state = "playing";
+  levelDisplayTimer = 120;
+  ensureAudio();
+}
+// Mouse click on the title screen: pick a level
+canvas.addEventListener("click", (e) => {
+  if (state !== "title") return;
+  const rect = canvas.getBoundingClientRect();
+  const sx = canvas.width / rect.width;
+  const sy = canvas.height / rect.height;
+  const mx = (e.clientX - rect.left) * sx;
+  const my = (e.clientY - rect.top) * sy;
+  for (const btn of levelButtons) {
+    if (mx >= btn.x && mx <= btn.x + btn.w && my >= btn.y && my <= btn.y + btn.h) {
+      startLevel(btn.level);
+      return;
+    }
+  }
+});
+// Mouse move: highlight button under cursor
+canvas.addEventListener("mousemove", (e) => {
+  if (state !== "title") return;
+  const rect = canvas.getBoundingClientRect();
+  const sx = canvas.width / rect.width;
+  const sy = canvas.height / rect.height;
+  const mx = (e.clientX - rect.left) * sx;
+  const my = (e.clientY - rect.top) * sy;
+  for (const btn of levelButtons) {
+    btn.hovered = (mx >= btn.x && mx <= btn.x + btn.w && my >= btn.y && my <= btn.y + btn.h);
+  }
+});
+
+</script>
+</body>
+</html>

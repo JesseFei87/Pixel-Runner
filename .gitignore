@@ -1,0 +1,15 @@
+doc/task_plan.md
+doc/progress.md
+doc/findings.md
+doc/task_issue.md
+
+# dependencies and generated site output
+/node_modules/
+/.vinext/
+/.wrangler/
+/dist/
+/coverage/
+/work/
+.DS_Store
+.env*
+npm-debug.log*

@@ -2,6 +2,14 @@ doc/task_plan.md
 doc/progress.md
 doc/findings.md
 doc/task_issue.md
+/tasks/lessons.md
+
+# local references and unused starter files
+/examples/d1/
+/app/chatgpt-auth.ts
+/public/file.svg
+/public/globe.svg
+/public/window.svg
 
 # dependencies and generated site output
 /node_modules/
